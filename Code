@@ -1,0 +1,385 @@
+"use client";
+
+import React, { useEffect, useRef, useState } from "react";
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Camera, Zap, Droplets, Beef, Bone, Magnet, Rotate3D, Activity, Orbit, Repeat } from "lucide-react";
+
+// Visual simulation parameters
+const MATERIALS = {
+  water: { 
+    id: "water", name: "Water / CSF", icon: Droplets, 
+    pd: 40, t1Rate: 0.002, t2Dephase: 0.005 
+  },
+  fat: { 
+    id: "fat", name: "Fat", icon: Beef, 
+    pd: 35, t1Rate: 0.015, t2Dephase: 0.03 
+  },
+  bone: { 
+    id: "bone", name: "Cortical Bone", icon: Bone, 
+    pd: 12, t1Rate: 0.008, t2Dephase: 0.1 
+  },
+};
+
+export default function MRI3DSimulation() {
+  const mountRef = useRef(null);
+  const [activeMaterial, setActiveMaterial] = useState("water");
+  const [signalText, setSignalText] = useState("");
+  const [flash, setFlash] = useState(false);
+  const [isAutoMode, setIsAutoMode] = useState(false);
+  
+  const physicsRef = useRef({
+    isPulsing: false,
+    pulseTarget: 0,
+    spins: [],
+    scene: null,
+    spinArrows: [],
+    nmvArrow: null,
+    waveMesh: null,
+    waveAnim: 0 // Used to track the RF wave expansion
+  });
+
+  // --- Auto Pulse Interval ---
+  useEffect(() => {
+    let interval;
+    if (isAutoMode) {
+      interval = setInterval(() => {
+        handleShootRF();
+      }, 5000); // Fire every 5 seconds
+    }
+    return () => clearInterval(interval);
+  }, [isAutoMode]);
+
+  useEffect(() => {
+    const width = mountRef.current.clientWidth;
+    const height = mountRef.current.clientHeight;
+    
+    // --- 1. Scene Setup ---
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color("#0f172a");
+    physicsRef.current.scene = scene;
+
+    const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 100);
+    camera.position.set(3, 2, 4);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(width, height);
+    renderer.setPixelRatio(window.devicePixelRatio);
+    mountRef.current.innerHTML = ""; 
+    mountRef.current.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+
+    // Reference Axes
+    scene.add(new THREE.AxesHelper(1.5));
+
+    // Net Magnetization Vector (Thick Green Arrow)
+    const nmvArrow = new THREE.ArrowHelper(new THREE.Vector3(0,1,0), new THREE.Vector3(0,0,0), 1.2, 0x22c55e, 0.25, 0.15);
+    scene.add(nmvArrow);
+    physicsRef.current.nmvArrow = nmvArrow;
+
+    // RF Wave Animation Mesh (A flat ring on the XZ plane)
+    const waveGeometry = new THREE.RingGeometry(0.8, 1.0, 32);
+    const waveMaterial = new THREE.MeshBasicMaterial({ color: 0x3b82f6, transparent: true, opacity: 0, side: THREE.DoubleSide });
+    const waveMesh = new THREE.Mesh(waveGeometry, waveMaterial);
+    waveMesh.rotation.x = Math.PI / 2; // Lay it flat to match the transverse plane
+    scene.add(waveMesh);
+    physicsRef.current.waveMesh = waveMesh;
+
+    // --- 2. Animation Loop ---
+    let animationId;
+    const LARMOR_FREQ = 0.05;
+    const TIP_RATE = 0.04;
+
+    const animate = () => {
+      animationId = requestAnimationFrame(animate);
+      const p = physicsRef.current;
+      const mat = MATERIALS[activeMaterial];
+      
+      let sumX = 0, sumY = 0, sumZ = 0;
+
+      // Handle RF Pulse Logic
+      if (p.isPulsing) {
+        p.pulseTarget -= TIP_RATE;
+        if (p.pulseTarget <= 0) p.isPulsing = false;
+      }
+
+      // Handle RF Wave Visual Animation
+      if (p.waveAnim > 0) {
+        p.waveAnim -= 0.02; // Fade speed
+        if (p.waveMesh) {
+          const scale = 1.0 + (1.0 - p.waveAnim) * 4.0; // Scale outwards
+          p.waveMesh.scale.set(scale, scale, scale);
+          p.waveMesh.material.opacity = p.waveAnim;
+        }
+      } else if (p.waveMesh) {
+        p.waveMesh.material.opacity = 0;
+      }
+
+      // Update each proton
+      p.spins.forEach((spin, index) => {
+        // T2 Dephasing
+        spin.phi += LARMOR_FREQ + (spin.speedOffset * mat.t2Dephase);
+        
+        if (p.isPulsing) {
+          // RF Tipping (spiraling down)
+          spin.theta += TIP_RATE;
+        } else {
+          // T1 Recovery
+          spin.theta += (spin.baseTheta - spin.theta) * mat.t1Rate;
+        }
+
+        // Convert Spherical to Cartesian 
+        const x = Math.sin(spin.theta) * Math.cos(spin.phi);
+        const z = Math.sin(spin.theta) * Math.sin(spin.phi);
+        const y = Math.cos(spin.theta);
+
+        const dir = new THREE.Vector3(x, y, z).normalize();
+        if (p.spinArrows[index]) p.spinArrows[index].setDirection(dir);
+
+        sumX += x;
+        sumY += y;
+        sumZ += z;
+      });
+
+      // Update Net Magnetization Vector
+      const nmvVector = new THREE.Vector3(sumX, sumY, sumZ);
+      const nmvLength = nmvVector.length() / 40; 
+      
+      if (nmvLength > 0.01) {
+        p.nmvArrow.setDirection(nmvVector.clone().normalize());
+        p.nmvArrow.setLength(nmvLength * 3.5, 0.25, 0.15); 
+      } else {
+        p.nmvArrow.setLength(0.01, 0.01, 0.01);
+      }
+
+      controls.update();
+      renderer.render(scene, camera);
+    };
+
+    animate();
+
+    return () => {
+      cancelAnimationFrame(animationId);
+      renderer.dispose();
+    };
+  }, [activeMaterial]);
+
+  // --- 3. Material Reconstruction ---
+  useEffect(() => {
+    const p = physicsRef.current;
+    if (!p.scene) return;
+
+    p.spinArrows.forEach(arrow => p.scene.remove(arrow));
+    p.spinArrows = [];
+    p.spins = [];
+
+    const mat = MATERIALS[activeMaterial];
+    const numUp = Math.floor(mat.pd * 0.75); 
+    const numDown = mat.pd - numUp;          
+
+    const generateSpin = (isUp) => {
+      const baseTheta = isUp ? Math.random() * 0.2 : Math.PI - (Math.random() * 0.2);
+      return {
+        type: isUp ? "up" : "down",
+        baseTheta: baseTheta, 
+        theta: baseTheta,
+        phi: Math.random() * Math.PI * 2,
+        speedOffset: (Math.random() - 0.5) * 2, 
+      };
+    };
+
+    for (let i = 0; i < numUp; i++) p.spins.push(generateSpin(true));
+    for (let i = 0; i < numDown; i++) p.spins.push(generateSpin(false));
+
+    p.spins.forEach((spin) => {
+      const color = spin.type === "up" ? 0x3b82f6 : 0xef4444;
+      const arrow = new THREE.ArrowHelper(new THREE.Vector3(0,1,0), new THREE.Vector3(0,0,0), 1, color, 0.15, 0.1);
+      p.scene.add(arrow);
+      p.spinArrows.push(arrow);
+    });
+
+  }, [activeMaterial]);
+
+  // --- Interaction Handlers ---
+  const handleShootRF = () => {
+    if (physicsRef.current.isPulsing) return;
+    physicsRef.current.isPulsing = true;
+    physicsRef.current.pulseTarget = Math.PI / 2;
+    physicsRef.current.waveAnim = 1.0; // Trigger the wave animation
+  };
+
+  const handleTakePhoto = () => {
+    let sumTransverseX = 0;
+    let sumTransverseZ = 0;
+    
+    physicsRef.current.spins.forEach((spin) => {
+      sumTransverseX += Math.sin(spin.theta) * Math.cos(spin.phi);
+      sumTransverseZ += Math.sin(spin.theta) * Math.sin(spin.phi);
+    });
+
+    const transverseMag = Math.sqrt(sumTransverseX ** 2 + sumTransverseZ ** 2) / 40;
+    
+    setSignalText(`Transverse Signal: ${(transverseMag * 100).toFixed(1)}`);
+    setFlash(true);
+    setTimeout(() => setFlash(false), 150);
+    setTimeout(() => setSignalText(""), 4000);
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-950 p-4 md:p-8 font-sans flex flex-col items-center">
+      
+      {/* SIMULATION PANEL */}
+      <Card className="w-full max-w-5xl bg-slate-900 border-slate-800 shadow-2xl overflow-hidden relative mb-12">
+        {/* Header UI */}
+        <div className="absolute top-4 left-4 z-10 text-white pointer-events-none">
+          <h2 className="text-xl font-bold">3D Tissue Simulator</h2>
+          <p className="text-sm text-slate-200 mt-1">Observe Proton Density, T1 Recovery, & T2 Dephasing</p>
+        </div>
+
+        {/* Material Selector UI */}
+        <div className="absolute top-4 right-4 z-10 flex gap-2">
+          {Object.values(MATERIALS).map((mat) => {
+            const Icon = mat.icon;
+            return (
+              <Button 
+                key={mat.id}
+                variant={activeMaterial === mat.id ? "default" : "outline"}
+                className={activeMaterial === mat.id ? "bg-fuchsia-600 hover:bg-fuchsia-700 text-white border-0" : "bg-slate-900/80 text-slate-100 border-slate-500 hover:bg-slate-700"}
+                onClick={() => setActiveMaterial(mat.id)}
+              >
+                <Icon className="w-4 h-4 mr-2" />
+                {mat.name}
+              </Button>
+            );
+          })}
+        </div>
+
+        {/* 3D Canvas */}
+        <div ref={mountRef} className="w-full h-[600px] cursor-move relative">
+          <div className={`absolute inset-0 bg-white pointer-events-none transition-opacity duration-150 ${flash ? "opacity-100" : "opacity-0"}`} />
+          {signalText && (
+            <div className="absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 z-20 pointer-events-none">
+              <div className="bg-fuchsia-600/90 text-white px-6 py-3 rounded-2xl font-mono text-2xl font-bold shadow-lg backdrop-blur-sm">
+                {signalText}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Control Panel */}
+        <div className="bg-slate-900 border-t border-slate-800 p-4 flex flex-wrap justify-center gap-4">
+          <Button onClick={handleShootRF} className="bg-blue-600 hover:bg-blue-500 text-white px-6 py-6 rounded-xl shadow-lg">
+            <Zap className="w-5 h-5 mr-2" /> Shoot 90° RF Pulse
+          </Button>
+          
+          <Button 
+            onClick={() => setIsAutoMode(!isAutoMode)} 
+            className={`${isAutoMode ? "bg-amber-500 hover:bg-amber-400 text-slate-900" : "bg-slate-800 hover:bg-slate-700 text-amber-500 border border-amber-500/30"} px-6 py-6 rounded-xl shadow-lg transition-colors`}
+          >
+            <Repeat className={`w-5 h-5 mr-2 ${isAutoMode ? "animate-spin-slow" : ""}`} /> 
+            {isAutoMode ? "Auto: ON (5s)" : "Auto: OFF"}
+          </Button>
+
+          <Button onClick={handleTakePhoto} variant="secondary" className="bg-fuchsia-200 hover:bg-fuchsia-300 text-fuchsia-900 px-6 py-6 rounded-xl shadow-lg">
+            <Camera className="w-5 h-5 mr-2" /> Measure Signal (Take Photo)
+          </Button>
+        </div>
+      </Card>
+
+      {/* EDUCATIONAL TEXT PANEL */}
+      <div className="w-full max-w-5xl text-slate-100 space-y-8 pb-16">
+        <div>
+          <h2 className="text-3xl font-bold text-white mb-4 tracking-tight">The Physics Behind the Simulation</h2>
+          <p className="text-xl leading-relaxed text-slate-200">
+            Welcome to the microscopic world of Magnetic Resonance Imaging (MRI). The simulation above models the quantum mechanical behavior of hydrogen protons inside a strong magnetic field. Here is a breakdown of the core principles you are observing:
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <Card className="bg-slate-800 border-slate-700 p-6 shadow-lg rounded-2xl">
+            <h3 className="text-xl font-bold text-white mb-3 flex items-center">
+              <Magnet className="w-5 h-5 mr-3 text-blue-400" /> 
+              1. The Main Magnetic Field (B₀) & Longitudinal Magnetization (Mz)
+            </h3>
+            <p className="text-base leading-relaxed text-slate-200 mb-3">
+              In nature, the hydrogen protons in your body spin randomly, and their magnetic fields cancel out. However, when you step into an MRI scanner, a massive magnetic field (<strong>B₀</strong>) forces these protons to align.
+            </p>
+            <ul className="text-base leading-relaxed text-slate-200 space-y-2 list-disc pl-5 marker:text-slate-400">
+              <li><strong>Up vs. Down:</strong> Protons can align either <em>parallel</em> (pointing UP, requiring less energy) or <em>anti-parallel</em> (pointing DOWN, requiring more energy).</li>
+              <li><strong>The Net Magnetization Vector:</strong> Because the "Up" state requires slightly less energy, more protons point up than down. If you sum up all the tiny magnetic fields, you get the <strong>Net Magnetization Vector (the thick green arrow)</strong>.</li>
+              <li><strong>Longitudinal Magnetization:</strong> When the NMV is resting parallel to the B₀ field (straight up the Z-axis), it is called <strong>Longitudinal Magnetization</strong>. We cannot measure the signal in this direction because the main magnetic field is too overwhelmingly strong.</li>
+            </ul>
+          </Card>
+
+          <Card className="bg-slate-800 border-slate-700 p-6 shadow-lg rounded-2xl">
+            <h3 className="text-xl font-bold text-white mb-3 flex items-center">
+              <Orbit className="w-5 h-5 mr-3 text-amber-400" /> 
+              2. Precession (The Wobble)
+            </h3>
+            <p className="text-base leading-relaxed text-slate-200">
+              Notice how the individual protons aren't just sitting still; they are wobbling like spinning tops. This is called <strong>precession</strong>. The speed of this wobble is strictly governed by the <strong>Larmor Equation</strong>, which dictates that protons will wobble faster if the main magnetic field is stronger.
+            </p>
+          </Card>
+
+          <Card className="bg-slate-800 border-slate-700 p-6 shadow-lg rounded-2xl">
+            <h3 className="text-xl font-bold text-white mb-3 flex items-center">
+              <Zap className="w-5 h-5 mr-3 text-fuchsia-400" /> 
+              3. The RF Pulse (B₁) & Transverse Magnetization (Mxy)
+            </h3>
+            <p className="text-base leading-relaxed text-slate-200 mb-3">
+              To actually "take a picture," we have to move that green Net Magnetization Vector away from the Z-axis so our coils can detect it.
+            </p>
+            <ul className="text-base leading-relaxed text-slate-200 space-y-2 list-disc pl-5 marker:text-slate-400">
+              <li><strong>The Pulse:</strong> When you click <em>Shoot 90° RF Pulse</em>, the simulation fires a Radiofrequency (RF) wave exactly matched to the protons' wobble speed (Larmor frequency).</li>
+              <li><strong>Spiraling Down:</strong> The protons absorb this energy and spiral down into the horizontal plane (the XY plane).</li>
+              <li><strong>Transverse Magnetization:</strong> The NMV is now spinning horizontally. As this magnetic field spins in the XY plane, it induces an electrical current in the MRI scanner's antennas. When you click <em>Take Photo</em>, you are measuring the strength of this transverse signal!</li>
+            </ul>
+          </Card>
+
+          <Card className="bg-slate-800 border-slate-700 p-6 shadow-lg rounded-2xl">
+            <h3 className="text-xl font-bold text-white mb-3 flex items-center">
+              <Rotate3D className="w-5 h-5 mr-3 text-emerald-400" /> 
+              4. Relaxation: T₁ Recovery and T₂ Dephasing
+            </h3>
+            <p className="text-base leading-relaxed text-slate-200 mb-3">
+              The moment the RF pulse stops, the protons want to return to their comfortable resting state along the Z-axis via two processes:
+            </p>
+            <ul className="text-base leading-relaxed text-slate-200 space-y-2 list-disc pl-5 marker:text-slate-400">
+              <li><strong>T₂ Dephasing (Transverse Decay):</strong> Watch the protons from top-down after a pulse. Due to microscopic differences in the local magnetic environment, they quickly "fan out" or dephase. As they point in opposing directions, their signals cancel out, and the Transverse Magnetization shrinks to zero.</li>
+              <li><strong>T₁ Recovery (Longitudinal Recovery):</strong> Watch from the side. Over time, they slowly release their absorbed energy into the surrounding tissue and stand back up along the Z-axis, regrowing the Longitudinal Magnetization.</li>
+            </ul>
+          </Card>
+        </div>
+
+        <Card className="bg-slate-800 border-slate-700 p-6 shadow-lg rounded-2xl">
+          <h3 className="text-xl font-bold text-white mb-4 flex items-center">
+            <Activity className="w-5 h-5 mr-3 text-rose-400" /> 
+            5. Tissue Contrast (Why we can tell fat from water)
+          </h3>
+          <p className="text-base leading-relaxed text-slate-200 mb-6">
+            If all protons behaved exactly the same, an MRI would just be a flat grey square. The magic of MRI is that protons behave differently depending on the molecule they are trapped in:
+          </p>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="bg-slate-900 p-5 rounded-xl border border-slate-700 shadow-inner">
+              <h4 className="text-lg font-bold text-white mb-2">Proton Density (PD)</h4>
+              <p className="text-sm text-slate-200 leading-relaxed">Tissues like bone have very few freely moving hydrogen protons compared to water. Less protons = a smaller Net Magnetization Vector = less signal.</p>
+            </div>
+            <div className="bg-slate-900 p-5 rounded-xl border border-slate-700 shadow-inner">
+              <h4 className="text-lg font-bold text-white mb-2">Fat</h4>
+              <p className="text-sm text-slate-200 leading-relaxed">Protons in fat molecules are tightly packed. They fan out (T₂ dephase) incredibly quickly, but they also give up their energy to their surroundings (T₁ recover) very fast.</p>
+            </div>
+            <div className="bg-slate-900 p-5 rounded-xl border border-slate-700 shadow-inner">
+              <h4 className="text-lg font-bold text-white mb-2">Water / CSF</h4>
+              <p className="text-sm text-slate-200 leading-relaxed">Protons in free water tumble around rapidly. It takes them a very long time to share their energy with their environment (long T₁ recovery), and a long time to dephase (long T₂ decay).</p>
+            </div>
+          </div>
+        </Card>
+
+      </div>
+    </div>
+  );
+}
