@@ -5,26 +5,30 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { Camera, Zap, Droplets, Beef, Bone, Magnet, Rotate3D, Activity, Orbit, Repeat } from "lucide-react";
 
-// Visual simulation parameters
+// Visual simulation parameters (now using native emojis to avoid CDN errors)
 const MATERIALS = {
   water: { 
-    id: "water", name: "Water / CSF", icon: Droplets, 
+    id: "water", name: "Water / CSF", icon: "💧", 
     pd: 40, t1Rate: 0.002, t2Dephase: 0.005 
   },
   fat: { 
-    id: "fat", name: "Fat", icon: Beef, 
+    id: "fat", name: "Fat", icon: "🥩", 
     pd: 35, t1Rate: 0.015, t2Dephase: 0.03 
   },
   bone: { 
-    id: "bone", name: "Cortical Bone", icon: Bone, 
+    id: "bone", name: "Cortical Bone", icon: "🦴", 
     pd: 12, t1Rate: 0.008, t2Dephase: 0.1 
   },
 };
 
 export default function MRI3DSimulation() {
   const mountRef = useRef(null);
+  const flipAngleRef = useRef(null);
+  const trProgressRef = useRef(null);
+  const trContainerRef = useRef(null);
+  const rfIndicatorRef = useRef(null);
+
   const [activeMaterial, setActiveMaterial] = useState("water");
   const [signalText, setSignalText] = useState("");
   const [flash, setFlash] = useState(false);
@@ -38,16 +42,27 @@ export default function MRI3DSimulation() {
     spinArrows: [],
     nmvArrow: null,
     waveMesh: null,
-    waveAnim: 0 // Used to track the RF wave expansion
+    waveAnim: 0,
+    isAutoMode: false,
+    lastPulseTime: 0
   });
+
+  // Sync React state to the mutable physics ref so the animation loop can read it
+  useEffect(() => {
+    physicsRef.current.isAutoMode = isAutoMode;
+    if (trContainerRef.current) {
+      trContainerRef.current.style.opacity = isAutoMode ? "1" : "0";
+    }
+  }, [isAutoMode]);
 
   // --- Auto Pulse Interval ---
   useEffect(() => {
     let interval;
     if (isAutoMode) {
+      physicsRef.current.lastPulseTime = Date.now();
       interval = setInterval(() => {
         handleShootRF();
-      }, 5000); // Fire every 5 seconds
+      }, 5000); 
     }
     return () => clearInterval(interval);
   }, [isAutoMode]);
@@ -76,16 +91,16 @@ export default function MRI3DSimulation() {
     // Reference Axes
     scene.add(new THREE.AxesHelper(1.5));
 
-    // Net Magnetization Vector (Thick Green Arrow)
+    // Net Magnetization Vector
     const nmvArrow = new THREE.ArrowHelper(new THREE.Vector3(0,1,0), new THREE.Vector3(0,0,0), 1.2, 0x22c55e, 0.25, 0.15);
     scene.add(nmvArrow);
     physicsRef.current.nmvArrow = nmvArrow;
 
-    // RF Wave Animation Mesh (A flat ring on the XZ plane)
+    // RF Wave Animation Mesh
     const waveGeometry = new THREE.RingGeometry(0.8, 1.0, 32);
     const waveMaterial = new THREE.MeshBasicMaterial({ color: 0x3b82f6, transparent: true, opacity: 0, side: THREE.DoubleSide });
     const waveMesh = new THREE.Mesh(waveGeometry, waveMaterial);
-    waveMesh.rotation.x = Math.PI / 2; // Lay it flat to match the transverse plane
+    waveMesh.rotation.x = Math.PI / 2; 
     scene.add(waveMesh);
     physicsRef.current.waveMesh = waveMesh;
 
@@ -101,17 +116,40 @@ export default function MRI3DSimulation() {
       
       let sumX = 0, sumY = 0, sumZ = 0;
 
-      // Handle RF Pulse Logic
+      // Handle RF Pulse Logic & Telemetry
       if (p.isPulsing) {
         p.pulseTarget -= TIP_RATE;
-        if (p.pulseTarget <= 0) p.isPulsing = false;
+        
+        // Update Live Flip Angle Telemetry
+        let currentAngle = (Math.PI / 2) - p.pulseTarget;
+        if (currentAngle < 0) currentAngle = 0;
+        if (currentAngle > Math.PI / 2) currentAngle = Math.PI / 2;
+        
+        if (flipAngleRef.current) flipAngleRef.current.innerText = `${Math.round(currentAngle * (180 / Math.PI))}°`;
+        if (rfIndicatorRef.current) rfIndicatorRef.current.style.opacity = "1";
+
+        if (p.pulseTarget <= 0) {
+          p.isPulsing = false;
+          if (rfIndicatorRef.current) rfIndicatorRef.current.style.opacity = "0.2";
+        }
+      } else {
+        if (flipAngleRef.current) flipAngleRef.current.innerText = `0°`;
+        if (rfIndicatorRef.current) rfIndicatorRef.current.style.opacity = "0.2";
       }
 
-      // Handle RF Wave Visual Animation
+      // Handle TR Progress Bar Telemetry
+      if (p.isAutoMode && trProgressRef.current) {
+        const elapsed = Date.now() - p.lastPulseTime;
+        let percent = (elapsed / 5000) * 100;
+        if (percent > 100) percent = 100;
+        trProgressRef.current.style.width = `${percent}%`;
+      }
+
+      // Wave Animation
       if (p.waveAnim > 0) {
-        p.waveAnim -= 0.02; // Fade speed
+        p.waveAnim -= 0.02; 
         if (p.waveMesh) {
-          const scale = 1.0 + (1.0 - p.waveAnim) * 4.0; // Scale outwards
+          const scale = 1.0 + (1.0 - p.waveAnim) * 4.0; 
           p.waveMesh.scale.set(scale, scale, scale);
           p.waveMesh.material.opacity = p.waveAnim;
         }
@@ -119,20 +157,16 @@ export default function MRI3DSimulation() {
         p.waveMesh.material.opacity = 0;
       }
 
-      // Update each proton
+      // Protons
       p.spins.forEach((spin, index) => {
-        // T2 Dephasing
         spin.phi += LARMOR_FREQ + (spin.speedOffset * mat.t2Dephase);
         
         if (p.isPulsing) {
-          // RF Tipping (spiraling down)
           spin.theta += TIP_RATE;
         } else {
-          // T1 Recovery
           spin.theta += (spin.baseTheta - spin.theta) * mat.t1Rate;
         }
 
-        // Convert Spherical to Cartesian 
         const x = Math.sin(spin.theta) * Math.cos(spin.phi);
         const z = Math.sin(spin.theta) * Math.sin(spin.phi);
         const y = Math.cos(spin.theta);
@@ -145,7 +179,7 @@ export default function MRI3DSimulation() {
         sumZ += z;
       });
 
-      // Update Net Magnetization Vector
+      // NMV
       const nmvVector = new THREE.Vector3(sumX, sumY, sumZ);
       const nmvLength = nmvVector.length() / 40; 
       
@@ -209,7 +243,8 @@ export default function MRI3DSimulation() {
     if (physicsRef.current.isPulsing) return;
     physicsRef.current.isPulsing = true;
     physicsRef.current.pulseTarget = Math.PI / 2;
-    physicsRef.current.waveAnim = 1.0; // Trigger the wave animation
+    physicsRef.current.waveAnim = 1.0; 
+    physicsRef.current.lastPulseTime = Date.now();
   };
 
   const handleTakePhoto = () => {
@@ -234,31 +269,48 @@ export default function MRI3DSimulation() {
       
       {/* SIMULATION PANEL */}
       <Card className="w-full max-w-5xl bg-slate-900 border-slate-800 shadow-2xl overflow-hidden relative mb-12">
-        {/* Header UI */}
         <div className="absolute top-4 left-4 z-10 text-white pointer-events-none">
           <h2 className="text-xl font-bold">3D Tissue Simulator</h2>
           <p className="text-sm text-slate-200 mt-1">Observe Proton Density, T1 Recovery, & T2 Dephasing</p>
         </div>
 
-        {/* Material Selector UI */}
         <div className="absolute top-4 right-4 z-10 flex gap-2">
-          {Object.values(MATERIALS).map((mat) => {
-            const Icon = mat.icon;
-            return (
-              <Button 
-                key={mat.id}
-                variant={activeMaterial === mat.id ? "default" : "outline"}
-                className={activeMaterial === mat.id ? "bg-fuchsia-600 hover:bg-fuchsia-700 text-white border-0" : "bg-slate-900/80 text-slate-100 border-slate-500 hover:bg-slate-700"}
-                onClick={() => setActiveMaterial(mat.id)}
-              >
-                <Icon className="w-4 h-4 mr-2" />
-                {mat.name}
-              </Button>
-            );
-          })}
+          {Object.values(MATERIALS).map((mat) => (
+            <Button 
+              key={mat.id}
+              variant={activeMaterial === mat.id ? "default" : "outline"}
+              className={activeMaterial === mat.id ? "bg-fuchsia-600 hover:bg-fuchsia-700 text-white border-0" : "bg-slate-900/80 text-slate-100 border-slate-500 hover:bg-slate-700"}
+              onClick={() => setActiveMaterial(mat.id)}
+            >
+              <span className="mr-2">{mat.icon}</span>
+              {mat.name}
+            </Button>
+          ))}
         </div>
 
-        {/* 3D Canvas */}
+        {/* TELEMETRY HUD */}
+        <div className="absolute bottom-4 left-4 z-10 flex flex-col gap-3 pointer-events-none">
+          {/* Flip Angle Monitor */}
+          <div className="bg-slate-950/80 p-3 rounded-xl border border-slate-700 shadow-lg backdrop-blur-sm w-48">
+            <div className="flex justify-between items-center mb-1">
+              <span className="text-xs text-slate-400 font-bold tracking-wider uppercase">Flip Angle</span>
+              <span ref={rfIndicatorRef} className="text-[10px] font-bold text-red-500 bg-red-500/20 px-2 py-0.5 rounded opacity-20 transition-opacity">RF TRANSMIT</span>
+            </div>
+            <div ref={flipAngleRef} className="text-3xl font-mono font-bold text-fuchsia-400">0°</div>
+          </div>
+
+          {/* TR Timer (Only visible in Auto Mode) */}
+          <div ref={trContainerRef} className="bg-slate-950/80 p-3 rounded-xl border border-slate-700 shadow-lg backdrop-blur-sm w-48 transition-opacity duration-300 opacity-0">
+            <div className="flex items-center mb-2">
+              <span className="mr-2 text-amber-400">⏱️</span>
+              <span className="text-xs text-slate-400 font-bold tracking-wider uppercase">TR Interval (5s)</span>
+            </div>
+            <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+              <div ref={trProgressRef} className="h-full bg-amber-400 w-0 transition-none" />
+            </div>
+          </div>
+        </div>
+
         <div ref={mountRef} className="w-full h-[600px] cursor-move relative">
           <div className={`absolute inset-0 bg-white pointer-events-none transition-opacity duration-150 ${flash ? "opacity-100" : "opacity-0"}`} />
           {signalText && (
@@ -270,22 +322,21 @@ export default function MRI3DSimulation() {
           )}
         </div>
 
-        {/* Control Panel */}
         <div className="bg-slate-900 border-t border-slate-800 p-4 flex flex-wrap justify-center gap-4">
           <Button onClick={handleShootRF} className="bg-blue-600 hover:bg-blue-500 text-white px-6 py-6 rounded-xl shadow-lg">
-            <Zap className="w-5 h-5 mr-2" /> Shoot 90° RF Pulse
+            <span className="mr-2">⚡</span> Shoot 90° RF Pulse
           </Button>
           
           <Button 
             onClick={() => setIsAutoMode(!isAutoMode)} 
             className={`${isAutoMode ? "bg-amber-500 hover:bg-amber-400 text-slate-900" : "bg-slate-800 hover:bg-slate-700 text-amber-500 border border-amber-500/30"} px-6 py-6 rounded-xl shadow-lg transition-colors`}
           >
-            <Repeat className={`w-5 h-5 mr-2 ${isAutoMode ? "animate-spin-slow" : ""}`} /> 
+            <span className={`mr-2 ${isAutoMode ? "inline-block animate-spin-slow" : ""}`}>🔄</span> 
             {isAutoMode ? "Auto: ON (5s)" : "Auto: OFF"}
           </Button>
 
           <Button onClick={handleTakePhoto} variant="secondary" className="bg-fuchsia-200 hover:bg-fuchsia-300 text-fuchsia-900 px-6 py-6 rounded-xl shadow-lg">
-            <Camera className="w-5 h-5 mr-2" /> Measure Signal (Take Photo)
+            <span className="mr-2">📸</span> Measure Signal
           </Button>
         </div>
       </Card>
@@ -302,8 +353,8 @@ export default function MRI3DSimulation() {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           <Card className="bg-slate-800 border-slate-700 p-6 shadow-lg rounded-2xl">
             <h3 className="text-xl font-bold text-white mb-3 flex items-center">
-              <Magnet className="w-5 h-5 mr-3 text-blue-400" /> 
-              1. The Main Magnetic Field (B₀) & Longitudinal Magnetization (Mz)
+              <span className="mr-3 text-xl">🧲</span>
+              1. The Main Magnetic Field (B₀) & Longitudinal Magnetization (M<sub>z</sub>)
             </h3>
             <p className="text-base leading-relaxed text-slate-200 mb-3">
               In nature, the hydrogen protons in your body spin randomly, and their magnetic fields cancel out. However, when you step into an MRI scanner, a massive magnetic field (<strong>B₀</strong>) forces these protons to align.
@@ -317,24 +368,30 @@ export default function MRI3DSimulation() {
 
           <Card className="bg-slate-800 border-slate-700 p-6 shadow-lg rounded-2xl">
             <h3 className="text-xl font-bold text-white mb-3 flex items-center">
-              <Orbit className="w-5 h-5 mr-3 text-amber-400" /> 
+              <span className="mr-3 text-xl">🪐</span> 
               2. Precession (The Wobble)
             </h3>
             <p className="text-base leading-relaxed text-slate-200">
-              Notice how the individual protons aren't just sitting still; they are wobbling like spinning tops. This is called <strong>precession</strong>. The speed of this wobble is strictly governed by the <strong>Larmor Equation</strong>, which dictates that protons will wobble faster if the main magnetic field is stronger.
+              Notice how the individual protons aren't just sitting still; they are wobbling like spinning tops. This is called <strong>precession</strong>. The speed of this wobble is governed by the <strong>Larmor Equation</strong>, which states that precessional frequency (&omega;<sub>0</sub>) is directly proportional to the magnetic field strength (B<sub>0</sub>).
+            </p>
+            <div className="bg-slate-950 p-4 rounded-lg border border-slate-700 my-4 font-mono text-center text-amber-300 text-lg shadow-inner">
+              &omega;<sub>0</sub> = &gamma;B<sub>0</sub>
+            </div>
+            <p className="text-sm text-slate-400 leading-relaxed text-center">
+              Where &gamma; is the gyromagnetic ratio (a constant for hydrogen).
             </p>
           </Card>
 
           <Card className="bg-slate-800 border-slate-700 p-6 shadow-lg rounded-2xl">
             <h3 className="text-xl font-bold text-white mb-3 flex items-center">
-              <Zap className="w-5 h-5 mr-3 text-fuchsia-400" /> 
-              3. The RF Pulse (B₁) & Transverse Magnetization (Mxy)
+              <span className="mr-3 text-xl">⚡</span>
+              3. The RF Pulse (B₁) & Transverse Magnetization (M<sub>xy</sub>)
             </h3>
             <p className="text-base leading-relaxed text-slate-200 mb-3">
               To actually "take a picture," we have to move that green Net Magnetization Vector away from the Z-axis so our coils can detect it.
             </p>
             <ul className="text-base leading-relaxed text-slate-200 space-y-2 list-disc pl-5 marker:text-slate-400">
-              <li><strong>The Pulse:</strong> When you click <em>Shoot 90° RF Pulse</em>, the simulation fires a Radiofrequency (RF) wave exactly matched to the protons' wobble speed (Larmor frequency).</li>
+              <li><strong>The Pulse & Flip Angle:</strong> When you click <em>Shoot 90° RF Pulse</em>, you are firing a targeted wave that tips the protons away from the Z-axis. You can see the real-time angle of this tip in the telemetry HUD.</li>
               <li><strong>Spiraling Down:</strong> The protons absorb this energy and spiral down into the horizontal plane (the XY plane).</li>
               <li><strong>Transverse Magnetization:</strong> The NMV is now spinning horizontally. As this magnetic field spins in the XY plane, it induces an electrical current in the MRI scanner's antennas. When you click <em>Take Photo</em>, you are measuring the strength of this transverse signal!</li>
             </ul>
@@ -342,22 +399,31 @@ export default function MRI3DSimulation() {
 
           <Card className="bg-slate-800 border-slate-700 p-6 shadow-lg rounded-2xl">
             <h3 className="text-xl font-bold text-white mb-3 flex items-center">
-              <Rotate3D className="w-5 h-5 mr-3 text-emerald-400" /> 
+              <span className="mr-3 text-xl">🔄</span>
               4. Relaxation: T₁ Recovery and T₂ Dephasing
             </h3>
             <p className="text-base leading-relaxed text-slate-200 mb-3">
-              The moment the RF pulse stops, the protons want to return to their comfortable resting state along the Z-axis via two processes:
+              The moment the RF pulse stops, the protons want to return to their comfortable resting state along the Z-axis. This follows the <strong>Bloch Equations</strong>:
             </p>
+            
+            <div className="bg-slate-950 p-4 rounded-lg border border-slate-700 my-4 font-mono text-center text-emerald-300 text-sm md:text-base space-y-2 shadow-inner">
+              <p className="text-slate-200 mb-1 font-sans text-xs uppercase tracking-wider">Longitudinal Recovery</p>
+              <div>M<sub>z</sub>(t) = M<sub>0</sub>(1 - e<sup>-t/T<sub>1</sub></sup>)</div>
+              <div className="border-b border-slate-800 my-2"></div>
+              <p className="text-slate-200 mb-1 font-sans text-xs uppercase tracking-wider mt-2">Transverse Decay</p>
+              <div>M<sub>xy</sub>(t) = M<sub>0</sub>e<sup>-t/T<sub>2</sub></sup></div>
+            </div>
+
             <ul className="text-base leading-relaxed text-slate-200 space-y-2 list-disc pl-5 marker:text-slate-400">
-              <li><strong>T₂ Dephasing (Transverse Decay):</strong> Watch the protons from top-down after a pulse. Due to microscopic differences in the local magnetic environment, they quickly "fan out" or dephase. As they point in opposing directions, their signals cancel out, and the Transverse Magnetization shrinks to zero.</li>
-              <li><strong>T₁ Recovery (Longitudinal Recovery):</strong> Watch from the side. Over time, they slowly release their absorbed energy into the surrounding tissue and stand back up along the Z-axis, regrowing the Longitudinal Magnetization.</li>
+              <li><strong>T₂ Dephasing:</strong> Due to microscopic differences in the local magnetic environment, spins quickly "fan out". As they point in opposing directions, their signals cancel out.</li>
+              <li><strong>T₁ Recovery:</strong> Over time, spins slowly release their absorbed energy into the surrounding tissue and stand back up along the Z-axis.</li>
             </ul>
           </Card>
         </div>
 
         <Card className="bg-slate-800 border-slate-700 p-6 shadow-lg rounded-2xl">
           <h3 className="text-xl font-bold text-white mb-4 flex items-center">
-            <Activity className="w-5 h-5 mr-3 text-rose-400" /> 
+            <span className="mr-3 text-xl">📈</span>
             5. Tissue Contrast (Why we can tell fat from water)
           </h3>
           <p className="text-base leading-relaxed text-slate-200 mb-6">
